@@ -1,18 +1,28 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import swaggerUi from 'swagger-ui-express';
+import { openApiSpec } from './docs/openapi.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
+import { evalRouter } from './routes/eval.js';
 
 export function createApp() {
   const app = express();
 
-  app.use(helmet());
+  app.use(helmet({ contentSecurityPolicy: false }));
   app.use(cors());
   app.use(express.json());
 
   app.get('/health', (_req, res) => {
     res.status(200).json({ status: 'ok', service: 'tomato-dispatch' });
   });
+
+  app.get('/docs/openapi.json', (_req, res) => {
+    res.status(200).json(openApiSpec);
+  });
+  app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
+
+  app.use('/api/eval', evalRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);
