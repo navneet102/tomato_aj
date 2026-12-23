@@ -6,12 +6,20 @@ import { openApiSpec } from './docs/openapi.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { evalRouter } from './routes/eval.js';
 import { ordersRouter } from './routes/orders.js';
+import { paymentsRouter } from './routes/payments.js';
 
 export function createApp() {
   const app = express();
 
   app.use(helmet({ contentSecurityPolicy: false }));
   app.use(cors());
+
+  app.use(
+    '/api/payments/webhook',
+    express.raw({ type: 'application/json', limit: '1mb' }),
+  );
+  app.use('/api/payments', paymentsRouter);
+
   app.use(express.json());
 
   app.get('/health', (_req, res) => {
