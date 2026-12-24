@@ -1,7 +1,15 @@
 import { createApp } from './app.js';
 import { config } from './config/index.js';
+import { closePool } from './db/pool.js';
+import { closeRedis } from './redis/client.js';
+import {
+  startOfflineSweeper,
+  stopOfflineSweeper,
+} from './services/locationService.js';
 
 const app = createApp();
+
+startOfflineSweeper();
 
 const server = app.listen(config.port, () => {
   console.log(
@@ -9,10 +17,18 @@ const server = app.listen(config.port, () => {
   );
 });
 
+let shuttingDown = false;
+
 function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
   console.log(`Received ${signal}, shutting down gracefully...`);
-  server.close(() => {
+  stopOfflineSweeper();
+
+  server.close(async () => {
     console.log('HTTP server closed.');
+    await Promise.allSettled([closeRedis(), closePool()]);
     process.exit(0);
   });
 

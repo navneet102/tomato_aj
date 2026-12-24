@@ -7,6 +7,7 @@ import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { evalRouter } from './routes/eval.js';
 import { ordersRouter } from './routes/orders.js';
 import { paymentsRouter } from './routes/payments.js';
+import { ridersRouter } from './routes/riders.js';
 
 export function createApp() {
   const app = express();
@@ -33,6 +34,7 @@ export function createApp() {
 
   app.use('/api/eval', evalRouter);
   app.use('/api/orders', ordersRouter);
+  app.use('/api/riders', ridersRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);
