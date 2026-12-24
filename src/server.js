@@ -3,13 +3,20 @@ import { config } from './config/index.js';
 import { closePool } from './db/pool.js';
 import { closeRedis } from './redis/client.js';
 import {
+  closeDispatch,
+  registerDispatchHook,
+  startDispatchWorker,
+} from './services/dispatchQueue.js';
+import {
   startOfflineSweeper,
   stopOfflineSweeper,
 } from './services/locationService.js';
 
 const app = createApp();
 
+registerDispatchHook();
 startOfflineSweeper();
+startDispatchWorker();
 
 const server = app.listen(config.port, () => {
   console.log(
@@ -28,6 +35,7 @@ function shutdown(signal) {
 
   server.close(async () => {
     console.log('HTTP server closed.');
+    await closeDispatch();
     await Promise.allSettled([closeRedis(), closePool()]);
     process.exit(0);
   });

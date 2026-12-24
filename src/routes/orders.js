@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { query, withTransaction } from '../db/index.js';
 import { authenticate, requireRoles } from '../middleware/auth.js';
 import { validate } from '../middleware/validate.js';
+import { getRedisClient } from '../redis/client.js';
+import { riderActiveOrdersKey } from '../services/locationService.js';
 import { AppError } from '../utils/errors.js';
 import {
   ORDER_STATUSES,
@@ -383,6 +385,24 @@ ordersRouter.post(
 
         return nextOrder;
       });
+
+      if (
+        (nextStatus === ORDER_STATUSES.DELIVERED ||
+          nextStatus === ORDER_STATUSES.CANCELLED) &&
+        updatedOrder.rider_id
+      ) {
+        try {
+          const redis = getRedisClient();
+          await redis.srem(
+            riderActiveOrdersKey(updatedOrder.rider_id),
+            updatedOrder.id,
+          );
+        } catch (err) {
+          console.warn(
+            `[orders] best-effort SREM failed for order ${updatedOrder.id}: ${err.message}`,
+          );
+        }
+      }
 
       if (nextStatus === ORDER_STATUSES.READY) {
         Promise.resolve()

@@ -49,6 +49,12 @@ export function createRedisSubscriber() {
   return subscriber;
 }
 
+export function createBullMQConnection() {
+  const connection = new Redis(config.redisUrl, buildRedisOptions());
+  attachQuietListeners(connection, 'bullmq');
+  return connection;
+}
+
 async function safeCloseClient(client) {
   if (!client) return;
   try {
