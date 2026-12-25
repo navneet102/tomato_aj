@@ -4,8 +4,15 @@ import { z } from 'zod';
 import { query, withTransaction } from '../db/index.js';
 import { authenticate, requireRoles } from '../middleware/auth.js';
 import { validate } from '../middleware/validate.js';
-import { getRedisClient } from '../redis/client.js';
-import { riderActiveOrdersKey } from '../services/locationService.js';
+import { createRedisSubscriber, getRedisClient } from '../redis/client.js';
+import {
+  calculateLegAwareEtaSeconds,
+  computeOrderEta,
+} from '../services/etaService.js';
+import {
+  orderTrackChannel,
+  riderActiveOrdersKey,
+} from '../services/locationService.js';
 import { AppError } from '../utils/errors.js';
 import {
   ORDER_STATUSES,
@@ -169,6 +176,17 @@ async function assertRoleCanTransition(dbClient, user, order, nextStatus) {
   throw AppError.forbidden('Insufficient permissions');
 }
 
+function authenticateSse(req, res, next) {
+  if (
+    !req.headers.authorization &&
+    typeof req.query?.token === 'string' &&
+    req.query.token.trim()
+  ) {
+    req.headers.authorization = `Bearer ${req.query.token.trim()}`;
+  }
+  return authenticate(req, res, next);
+}
+
 export const ordersRouter = Router();
 
 ordersRouter.post(
@@ -299,7 +317,13 @@ ordersRouter.get(
   async (req, res, next) => {
     try {
       const { id } = req.validated.params;
-      const result = await query('SELECT * FROM orders WHERE id = $1', [id]);
+      const result = await query(
+        `SELECT o.*, r.lat AS restaurant_lat, r.lng AS restaurant_lng
+         FROM orders o
+         LEFT JOIN restaurants r ON r.id = o.restaurant_id
+         WHERE o.id = $1`,
+        [id],
+      );
 
       if (result.rowCount === 0) {
         throw AppError.notFound('Order not found');
@@ -311,7 +335,181 @@ ordersRouter.get(
         throw AppError.forbidden('You do not have permission to view this order');
       }
 
-      return res.status(200).json(formatOrderResponse(order));
+      const response = formatOrderResponse(order);
+      if (order.rider_id) {
+        const liveEta = await computeOrderEta(order);
+        if (liveEta.rider_location && liveEta.eta_seconds !== null) {
+          response.eta_seconds = liveEta.eta_seconds;
+        }
+      }
+
+      return res.status(200).json(response);
+    } catch (err) {
+      return next(err);
+    }
+  },
+);
+
+ordersRouter.get(
+  '/:id/track',
+  authenticateSse,
+  validate({ params: orderIdParamsSchema }),
+  async (req, res, next) => {
+    try {
+      const { id } = req.validated.params;
+      const result = await query(
+        `SELECT o.*, r.lat AS restaurant_lat, r.lng AS restaurant_lng
+         FROM orders o
+         LEFT JOIN restaurants r ON r.id = o.restaurant_id
+         WHERE o.id = $1`,
+        [id],
+      );
+
+      if (result.rowCount === 0) {
+        throw AppError.notFound('Order not found');
+      }
+
+      const order = result.rows[0];
+      const allowed = await canReadOrder({ query }, req.user, order);
+      if (!allowed) {
+        throw AppError.forbidden('You do not have permission to track this order');
+      }
+
+      const restaurantCoords =
+        order.restaurant_lat != null && order.restaurant_lng != null
+          ? {
+              lat: Number(order.restaurant_lat),
+              lng: Number(order.restaurant_lng),
+            }
+          : null;
+      const dropoffCoords =
+        order.dropoff_lat != null && order.dropoff_lng != null
+          ? {
+              lat: Number(order.dropoff_lat),
+              lng: Number(order.dropoff_lng),
+            }
+          : null;
+
+      const etaInfo = await computeOrderEta(order);
+      const snapshotEtaSeconds =
+        etaInfo.eta_seconds !== null
+          ? etaInfo.eta_seconds
+          : order.eta_seconds != null
+            ? Number(order.eta_seconds)
+            : null;
+
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
+
+      let closed = false;
+      let currentStatus = order.status;
+      const channel = orderTrackChannel(order.id);
+      const subscriber = createRedisSubscriber();
+
+      const writeEvent = (eventName, payload) => {
+        if (closed) return;
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+      };
+
+      const snapshot = {
+        id: order.id,
+        status: order.status,
+        total: Number(order.total),
+        rider_id: order.rider_id ?? null,
+        eta_seconds: snapshotEtaSeconds,
+        batched_order_ids: Array.isArray(order.batched_order_ids)
+          ? order.batched_order_ids
+          : [],
+        stop_sequence:
+          order.stop_sequence != null ? Number(order.stop_sequence) : 1,
+        rider_location: etaInfo.rider_location,
+        timestamp: Math.floor(Date.now() / 1000),
+      };
+
+      writeEvent('snapshot', snapshot);
+
+      const keepaliveTimer = setInterval(() => {
+        if (!closed) {
+          res.write(': keepalive\n\n');
+        }
+      }, 20000);
+
+      const onMessage = (msgChannel, rawMessage) => {
+        if (closed || msgChannel !== channel) return;
+        let event;
+        try {
+          event = JSON.parse(rawMessage);
+        } catch {
+          return;
+        }
+        if (!event || typeof event !== 'object') return;
+
+        if (event.type === 'location') {
+          const etaSeconds = calculateLegAwareEtaSeconds({
+            status: currentStatus,
+            riderCoords: { lat: event.lat, lng: event.lng },
+            restaurantCoords,
+            dropoffCoords,
+            speedKmh: event.speed_kmh,
+          });
+
+          writeEvent('location', {
+            type: 'location',
+            order_id: order.id,
+            rider_id: event.rider_id,
+            lat: event.lat,
+            lng: event.lng,
+            speed_kmh: event.speed_kmh,
+            eta_seconds: etaSeconds,
+            ts: event.ts,
+          });
+          return;
+        }
+
+        if (event.type === 'status') {
+          if (event.status) {
+            currentStatus = event.status;
+          }
+          writeEvent('status', event);
+          return;
+        }
+
+        if (!closed) {
+          res.write(`data: ${JSON.stringify(event)}\n\n`);
+        }
+      };
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(keepaliveTimer);
+        subscriber.removeListener('message', onMessage);
+        subscriber
+          .unsubscribe(channel)
+          .catch(() => {})
+          .finally(() => {
+            subscriber.quit().catch(() => {
+              try {
+                subscriber.disconnect();
+              } catch {
+                // Ignore disconnect errors during cleanup
+              }
+            });
+          });
+      };
+
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+
+      subscriber.on('message', onMessage);
+      subscriber.subscribe(channel).catch((err) => {
+        console.warn(
+          `[orders] SSE subscribe failed for channel ${channel}: ${err.message}`,
+        );
+      });
     } catch (err) {
       return next(err);
     }
@@ -330,61 +528,83 @@ ordersRouter.post(
       const { id } = req.validated.params;
       const { status: nextStatus, reason } = req.validated.body;
 
-      const updatedOrder = await withTransaction(async (client) => {
-        const result = await client.query(
-          'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
-          [id],
-        );
-
-        if (result.rowCount === 0) {
-          throw AppError.notFound('Order not found');
-        }
-
-        const order = result.rows[0];
-
-        await assertRoleCanTransition(client, req.user, order, nextStatus);
-        assertValidTransition(order.status, nextStatus, order.payment_status);
-
-        if (
-          (nextStatus === ORDER_STATUSES.CANCELLED ||
-            nextStatus === ORDER_STATUSES.DELIVERED) &&
-          order.rider_id
-        ) {
-          await client.query(
-            `UPDATE riders
-             SET active_orders = GREATEST(active_orders - 1, 0),
-                 updated_at = NOW()
-             WHERE id = $1`,
-            [order.rider_id],
+      const { updatedOrder, previousStatus } = await withTransaction(
+        async (client) => {
+          const result = await client.query(
+            'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
+            [id],
           );
-        }
 
-        const updated = await client.query(
-          `UPDATE orders
-           SET status = $1,
-               updated_at = NOW()
-           WHERE id = $2
-           RETURNING *`,
-          [nextStatus, id],
+          if (result.rowCount === 0) {
+            throw AppError.notFound('Order not found');
+          }
+
+          const order = result.rows[0];
+
+          await assertRoleCanTransition(client, req.user, order, nextStatus);
+          assertValidTransition(order.status, nextStatus, order.payment_status);
+
+          if (
+            (nextStatus === ORDER_STATUSES.CANCELLED ||
+              nextStatus === ORDER_STATUSES.DELIVERED) &&
+            order.rider_id
+          ) {
+            await client.query(
+              `UPDATE riders
+               SET active_orders = GREATEST(active_orders - 1, 0),
+                   updated_at = NOW()
+               WHERE id = $1`,
+              [order.rider_id],
+            );
+          }
+
+          const updated = await client.query(
+            `UPDATE orders
+             SET status = $1,
+                 updated_at = NOW()
+             WHERE id = $2
+             RETURNING *`,
+            [nextStatus, id],
+          );
+
+          const nextOrder = updated.rows[0];
+
+          await recordOrderEvent(client, {
+            orderId: nextOrder.id,
+            eventType:
+              nextStatus === ORDER_STATUSES.CANCELLED
+                ? 'ORDER_CANCELLED'
+                : 'STATUS_CHANGED',
+            actorId: req.user.id,
+            actorRole: req.user.role,
+            fromStatus: order.status,
+            toStatus: nextStatus,
+            payload: reason ? { reason } : {},
+          });
+
+          return { updatedOrder: nextOrder, previousStatus: order.status };
+        },
+      );
+
+      try {
+        const redis = getRedisClient();
+        await redis.publish(
+          orderTrackChannel(updatedOrder.id),
+          JSON.stringify({
+            type: 'status',
+            order_id: updatedOrder.id,
+            status: updatedOrder.status,
+            previous_status: previousStatus,
+            rider_id: updatedOrder.rider_id ?? null,
+            reason: reason ?? null,
+            ts: Math.floor(Date.now() / 1000),
+          }),
         );
-
-        const nextOrder = updated.rows[0];
-
-        await recordOrderEvent(client, {
-          orderId: nextOrder.id,
-          eventType:
-            nextStatus === ORDER_STATUSES.CANCELLED
-              ? 'ORDER_CANCELLED'
-              : 'STATUS_CHANGED',
-          actorId: req.user.id,
-          actorRole: req.user.role,
-          fromStatus: order.status,
-          toStatus: nextStatus,
-          payload: reason ? { reason } : {},
-        });
-
-        return nextOrder;
-      });
+      } catch (err) {
+        console.warn(
+          `[orders] best-effort status PUBLISH failed for order ${updatedOrder.id}: ${err.message}`,
+        );
+      }
 
       if (
         (nextStatus === ORDER_STATUSES.DELIVERED ||
