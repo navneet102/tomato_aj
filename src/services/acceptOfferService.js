@@ -116,6 +116,84 @@ export async function acceptOfferAtomic({ riderId, offerId }) {
       [riderId],
     );
 
+    const otherActiveResult = await client.query(
+      `SELECT id, status, batched_order_ids, stop_sequence
+       FROM orders
+       WHERE rider_id = $1
+         AND status IN ('READY', 'PICKED_UP')
+         AND id <> $2
+       ORDER BY created_at ASC
+       FOR UPDATE`,
+      [riderId, order.id],
+    );
+
+    let batchedOrderIds = [];
+    let stopSequence = 1;
+    const updatedPartnerOrders = [];
+
+    if (otherActiveResult.rowCount > 0) {
+      const otherOrderIds = otherActiveResult.rows.map((row) => row.id);
+      batchedOrderIds = otherOrderIds;
+      stopSequence = 2;
+
+      await client.query(
+        `UPDATE orders
+         SET batched_order_ids = $1::uuid[],
+             stop_sequence = 2,
+             updated_at = NOW()
+         WHERE id = $2`,
+        [batchedOrderIds, order.id],
+      );
+
+      for (const existingOrder of otherActiveResult.rows) {
+        const partnerIds = Array.from(
+          new Set([
+            ...otherOrderIds.filter((id) => id !== existingOrder.id),
+            order.id,
+          ]),
+        );
+
+        await client.query(
+          `UPDATE orders
+           SET batched_order_ids = $1::uuid[],
+               stop_sequence = 1,
+               updated_at = NOW()
+           WHERE id = $2`,
+          [partnerIds, existingOrder.id],
+        );
+
+        updatedPartnerOrders.push({
+          id: existingOrder.id,
+          status: existingOrder.status,
+          batched_order_ids: partnerIds,
+          stop_sequence: 1,
+        });
+
+        await recordOrderEvent(client, {
+          orderId: existingOrder.id,
+          eventType: 'BATCH_UPDATED',
+          actorId: riderId,
+          actorRole: 'rider',
+          payload: {
+            batched_order_ids: partnerIds,
+            stop_sequence: 1,
+            partner_order_id: order.id,
+          },
+        });
+      }
+
+      await recordOrderEvent(client, {
+        orderId: order.id,
+        eventType: 'BATCH_UPDATED',
+        actorId: riderId,
+        actorRole: 'rider',
+        payload: {
+          batched_order_ids: batchedOrderIds,
+          stop_sequence: stopSequence,
+        },
+      });
+    }
+
     await recordOrderEvent(client, {
       orderId: order.id,
       eventType: 'OFFER_ACCEPTED',
@@ -124,6 +202,8 @@ export async function acceptOfferAtomic({ riderId, offerId }) {
       payload: {
         offer_id: offerId,
         rider_id: riderId,
+        batched_order_ids: batchedOrderIds,
+        stop_sequence: stopSequence,
       },
     });
 
@@ -133,6 +213,9 @@ export async function acceptOfferAtomic({ riderId, offerId }) {
       rider_id: riderId,
       order_status: order.status,
       active_orders: rider.active_orders + 1,
+      batched_order_ids: batchedOrderIds,
+      stop_sequence: stopSequence,
+      updated_partner_orders: updatedPartnerOrders,
     };
   });
 
@@ -148,8 +231,23 @@ export async function acceptOfferAtomic({ riderId, offerId }) {
         order_id: txResult.order_id,
         status: txResult.order_status,
         rider_id: riderId,
+        batched_order_ids: txResult.batched_order_ids,
+        stop_sequence: txResult.stop_sequence,
       }),
     );
+    for (const partner of txResult.updated_partner_orders) {
+      pipeline.publish(
+        orderTrackChannel(partner.id),
+        JSON.stringify({
+          type: 'status',
+          order_id: partner.id,
+          status: partner.status,
+          rider_id: riderId,
+          batched_order_ids: partner.batched_order_ids,
+          stop_sequence: partner.stop_sequence,
+        }),
+      );
+    }
     await pipeline.exec();
   } catch (err) {
     console.warn(
@@ -163,5 +261,7 @@ export async function acceptOfferAtomic({ riderId, offerId }) {
     rider_id: txResult.rider_id,
     status: 'ACCEPTED',
     active_orders: txResult.active_orders,
+    batched_order_ids: txResult.batched_order_ids,
+    stop_sequence: txResult.stop_sequence,
   };
 }

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Queue, Worker } from 'bullmq';
 import { query, withTransaction } from '../db/index.js';
 import { createBullMQConnection } from '../redis/client.js';
+import { scoreDispatchCandidate } from './batchingService.js';
 import { getOnlineRiderCandidates } from './locationService.js';
 import { recordOrderEvent, setDispatchHook } from './orderService.js';
 
@@ -63,7 +64,11 @@ export async function enqueueExpireOffer(
   );
 }
 
-export async function processDispatchOrder({ orderId, radiusKm }) {
+export async function processDispatchOrder({
+  orderId,
+  radiusKm,
+  preferBatching = false,
+}) {
   const orderResult = await query(
     `SELECT o.*, r.lat AS restaurant_lat, r.lng AS restaurant_lng
      FROM orders o
@@ -97,11 +102,12 @@ export async function processDispatchOrder({ orderId, radiusKm }) {
   );
 
   let selectedCandidate = null;
+  let selectedScore = null;
 
   if (untriedCandidates.length > 0) {
     const candidateIds = untriedCandidates.map((c) => c.rider_id);
     const eligibleResult = await query(
-      `SELECT r.id
+      `SELECT r.id, r.capacity, r.active_orders
        FROM riders r
        WHERE r.id = ANY($1::uuid[])
          AND r.is_available = TRUE
@@ -115,16 +121,59 @@ export async function processDispatchOrder({ orderId, radiusKm }) {
       [candidateIds, orderId],
     );
 
-    const eligibleIds = new Set(eligibleResult.rows.map((row) => row.id));
+    const riderMetaMap = new Map(
+      eligibleResult.rows.map((row) => [row.id, row]),
+    );
     const eligibleCandidates = untriedCandidates.filter((c) =>
-      eligibleIds.has(c.rider_id),
+      riderMetaMap.has(c.rider_id),
     );
 
-    // Step 11 hook: 2-order route batching detour scoring can re-rank eligibleCandidates here.
-    // Step 12 hook: surge expansion multiplier / dynamic radius rules can apply here.
     if (eligibleCandidates.length > 0) {
-      // getOnlineRiderCandidates returns candidates sorted ASC by distance_km.
-      selectedCandidate = eligibleCandidates[0];
+      const eligibleIdsArray = eligibleCandidates.map((c) => c.rider_id);
+      const activeOrdersResult = await query(
+        `SELECT o.id, o.rider_id, o.status, o.dropoff_lat, o.dropoff_lng,
+                r.lat AS restaurant_lat, r.lng AS restaurant_lng, o.created_at
+         FROM orders o
+         JOIN restaurants r ON r.id = o.restaurant_id
+         WHERE o.rider_id = ANY($1::uuid[])
+           AND o.status IN ('READY', 'PICKED_UP')
+         ORDER BY o.created_at ASC`,
+        [eligibleIdsArray],
+      );
+
+      const activeOrdersByRider = new Map();
+      for (const activeOrder of activeOrdersResult.rows) {
+        if (!activeOrdersByRider.has(activeOrder.rider_id)) {
+          activeOrdersByRider.set(activeOrder.rider_id, []);
+        }
+        activeOrdersByRider.get(activeOrder.rider_id).push(activeOrder);
+      }
+
+      // Step 12 hook: surge expansion multiplier / dynamic radius rules can pass preferBatching.
+      const scored = [];
+      for (const candidate of eligibleCandidates) {
+        const result = scoreDispatchCandidate({
+          candidate,
+          riderMeta: riderMetaMap.get(candidate.rider_id),
+          activeOrders: activeOrdersByRider.get(candidate.rider_id) ?? [],
+          newOrder: order,
+          preferBatching,
+        });
+        if (result.eligible) {
+          scored.push({ candidate, result });
+        }
+      }
+
+      if (scored.length > 0) {
+        scored.sort((a, b) => {
+          if (a.result.score !== b.result.score) {
+            return a.result.score - b.result.score;
+          }
+          return a.candidate.distance_km - b.candidate.distance_km;
+        });
+        selectedCandidate = scored[0].candidate;
+        selectedScore = scored[0].result;
+      }
     }
   }
 
@@ -164,13 +213,16 @@ export async function processDispatchOrder({ orderId, radiusKm }) {
   }
 
   const offerId = crypto.randomUUID();
+  const offerDetourKm = Number(selectedScore?.detour_km ?? 0);
+  const isBatchOffer = Boolean(selectedScore?.is_batch);
+
   const createdOffer = await withTransaction(async (client) => {
     const inserted = await client.query(
-      `INSERT INTO offers (id, order_id, rider_id, status, expires_at)
-       VALUES ($1, $2, $3, 'PENDING', NOW() + interval '30 seconds')
+      `INSERT INTO offers (id, order_id, rider_id, status, expires_at, detour_km)
+       VALUES ($1, $2, $3, 'PENDING', NOW() + interval '30 seconds', $4)
        ON CONFLICT (order_id, rider_id) WHERE status = 'PENDING' DO NOTHING
        RETURNING *`,
-      [offerId, orderId, selectedCandidate.rider_id],
+      [offerId, orderId, selectedCandidate.rider_id, offerDetourKm],
     );
 
     if (inserted.rowCount === 0) {
@@ -185,6 +237,8 @@ export async function processDispatchOrder({ orderId, radiusKm }) {
         offer_id: offer.id,
         rider_id: selectedCandidate.rider_id,
         radius_km: effectiveRadius,
+        is_batch: isBatchOffer,
+        detour_km: offerDetourKm,
       },
     });
 
@@ -201,6 +255,8 @@ export async function processDispatchOrder({ orderId, radiusKm }) {
     offered: true,
     offer_id: createdOffer.id,
     rider_id: selectedCandidate.rider_id,
+    is_batch: isBatchOffer,
+    detour_km: offerDetourKm,
   };
 }
 
