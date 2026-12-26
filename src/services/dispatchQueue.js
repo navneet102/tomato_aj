@@ -5,6 +5,7 @@ import { createBullMQConnection } from '../redis/client.js';
 import { scoreDispatchCandidate } from './batchingService.js';
 import { getOnlineRiderCandidates } from './locationService.js';
 import { recordOrderEvent, setDispatchHook } from './orderService.js';
+import { getZoneSurgeStatus, recordZoneOrderDemand } from './surgeService.js';
 
 export const DISPATCH_QUEUE_NAME = 'dispatch';
 export const OFFER_TTL_MS = 30000;
@@ -86,9 +87,23 @@ export async function processDispatchOrder({
     return { skipped: true, reason: 'ORDER_NOT_DISPATCHABLE' };
   }
 
-  const effectiveRadius = Number(
+  const baseRadius = Number(
     radiusKm ?? order.dispatch_radius_km ?? RADIUS_STEPS_KM[0],
   );
+  const zoneSurge = await getZoneSurgeStatus(
+    Number(order.restaurant_lat),
+    Number(order.restaurant_lng),
+  );
+  const effectiveRadius = zoneSurge.surge_active
+    ? Math.max(baseRadius, zoneSurge.initial_radius_km)
+    : baseRadius;
+  const effectivePreferBatching = Boolean(
+    preferBatching || zoneSurge.prefer_batching,
+  );
+  const storedSurgeMultiplier = Number(order.surge_multiplier ?? 1);
+  const effectiveSurgeMultiplier = zoneSurge.surge_active
+    ? Math.max(storedSurgeMultiplier, zoneSurge.surge_multiplier)
+    : storedSurgeMultiplier;
 
   const onlineCandidates = await getOnlineRiderCandidates({
     lat: Number(order.restaurant_lat),
@@ -149,7 +164,6 @@ export async function processDispatchOrder({
         activeOrdersByRider.get(activeOrder.rider_id).push(activeOrder);
       }
 
-      // Step 12 hook: surge expansion multiplier / dynamic radius rules can pass preferBatching.
       const scored = [];
       for (const candidate of eligibleCandidates) {
         const result = scoreDispatchCandidate({
@@ -157,7 +171,7 @@ export async function processDispatchOrder({
           riderMeta: riderMetaMap.get(candidate.rider_id),
           activeOrders: activeOrdersByRider.get(candidate.rider_id) ?? [],
           newOrder: order,
-          preferBatching,
+          preferBatching: effectivePreferBatching,
         });
         if (result.eligible) {
           scored.push({ candidate, result });
@@ -229,6 +243,19 @@ export async function processDispatchOrder({
       return null;
     }
 
+    if (
+      zoneSurge.surge_active &&
+      effectiveSurgeMultiplier > storedSurgeMultiplier
+    ) {
+      await client.query(
+        `UPDATE orders
+         SET surge_multiplier = $1,
+             updated_at = NOW()
+         WHERE id = $2`,
+        [effectiveSurgeMultiplier, orderId],
+      );
+    }
+
     const offer = inserted.rows[0];
     await recordOrderEvent(client, {
       orderId,
@@ -239,6 +266,9 @@ export async function processDispatchOrder({
         radius_km: effectiveRadius,
         is_batch: isBatchOffer,
         detour_km: offerDetourKm,
+        surge_active: zoneSurge.surge_active,
+        surge_multiplier: effectiveSurgeMultiplier,
+        zone_id: zoneSurge.zone_id,
       },
     });
 
@@ -337,11 +367,33 @@ export async function processExpireOffer({ offerId }) {
 }
 
 export function registerDispatchHook() {
-  setDispatchHook((order) =>
-    enqueueDispatchOrder(order.id, {
+  setDispatchHook(async (order) => {
+    try {
+      let lat = order.restaurant_lat;
+      let lng = order.restaurant_lng;
+      if (lat == null || lng == null) {
+        const restResult = await query(
+          'SELECT lat, lng FROM restaurants WHERE id = $1',
+          [order.restaurant_id],
+        );
+        if (restResult.rowCount > 0) {
+          lat = restResult.rows[0].lat;
+          lng = restResult.rows[0].lng;
+        }
+      }
+      if (lat != null && lng != null) {
+        await recordZoneOrderDemand(lat, lng, 1);
+      }
+    } catch (err) {
+      console.warn(
+        `[dispatchQueue] best-effort surge demand increment failed for order ${order.id}: ${err.message}`,
+      );
+    }
+
+    return enqueueDispatchOrder(order.id, {
       radiusKm: order.dispatch_radius_km,
-    }),
-  );
+    });
+  });
 }
 
 registerDispatchHook();

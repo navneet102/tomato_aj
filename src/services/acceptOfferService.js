@@ -3,6 +3,7 @@ import { getRedisClient } from '../redis/client.js';
 import { AppError } from '../utils/errors.js';
 import { orderTrackChannel, riderActiveOrdersKey } from './locationService.js';
 import { recordOrderEvent } from './orderService.js';
+import { recordZoneOrderDemand } from './surgeService.js';
 
 export async function acceptOfferAtomic({ riderId, offerId }) {
   const txResult = await withTransaction(async (client) => {
@@ -25,7 +26,11 @@ export async function acceptOfferAtomic({ riderId, offerId }) {
     }
 
     const orderResult = await client.query(
-      'SELECT * FROM orders WHERE id = $1 FOR UPDATE',
+      `SELECT o.*, r.lat AS restaurant_lat, r.lng AS restaurant_lng
+       FROM orders o
+       JOIN restaurants r ON r.id = o.restaurant_id
+       WHERE o.id = $1
+       FOR UPDATE OF o`,
       [offer.order_id],
     );
 
@@ -216,6 +221,8 @@ export async function acceptOfferAtomic({ riderId, offerId }) {
       batched_order_ids: batchedOrderIds,
       stop_sequence: stopSequence,
       updated_partner_orders: updatedPartnerOrders,
+      restaurant_lat: order.restaurant_lat,
+      restaurant_lng: order.restaurant_lng,
     };
   });
 
@@ -249,6 +256,11 @@ export async function acceptOfferAtomic({ riderId, offerId }) {
       );
     }
     await pipeline.exec();
+    await recordZoneOrderDemand(
+      txResult.restaurant_lat,
+      txResult.restaurant_lng,
+      -1,
+    );
   } catch (err) {
     console.warn(
       `[acceptOfferService] best-effort Redis publish failed for order ${txResult.order_id}: ${err.message}`,

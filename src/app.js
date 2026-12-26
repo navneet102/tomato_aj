@@ -5,6 +5,7 @@ import swaggerUi from 'swagger-ui-express';
 import { openApiSpec } from './docs/openapi.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { evalRouter } from './routes/eval.js';
+import { opsRouter } from './routes/ops.js';
 import { ordersRouter } from './routes/orders.js';
 import { paymentsRouter } from './routes/payments.js';
 import { ridersRouter } from './routes/riders.js';
@@ -34,6 +35,7 @@ export function createApp() {
   app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
   app.use('/api/eval', evalRouter);
+  app.use('/api/ops', opsRouter);
   app.use('/api/orders', ordersRouter);
   app.use('/api/riders', ridersRouter);
   app.use('/api/support', supportRouter);
