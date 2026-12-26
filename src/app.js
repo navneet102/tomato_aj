@@ -4,6 +4,7 @@ import helmet from 'helmet';
 import swaggerUi from 'swagger-ui-express';
 import { openApiSpec } from './docs/openapi.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
+import { rateLimiter } from './middleware/rateLimiter.js';
 import { evalRouter } from './routes/eval.js';
 import { opsRouter } from './routes/ops.js';
 import { ordersRouter } from './routes/orders.js';
@@ -24,6 +25,7 @@ export function createApp() {
   app.use('/api/payments', paymentsRouter);
 
   app.use(express.json());
+  app.use(rateLimiter());
 
   app.get('/health', (_req, res) => {
     res.status(200).json({ status: 'ok', service: 'tomato-dispatch' });
