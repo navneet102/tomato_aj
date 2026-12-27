@@ -113,6 +113,44 @@ ETA (`src/services/etaService.js`) uses `haversineKm * 1.35` (urban road factor)
 
 `src/services/supportService.js` provides Gemini (`@google/genai`) with live tool functions (`get_order_state`, `get_order_events`, `get_rider_eta`, `classify_delay`) and a strict system prompt prohibiting invented statuses. Delay reasons (`PAYMENT_PENDING`, `KITCHEN_DELAY`, `DISPATCH_DELAY`, `RIDER_TRANSIT_DELAY`, `ON_TIME`) are computed deterministically by `src/services/delayClassifier.js`. When `GEMINI_API_KEY` is unset or the API fails, a deterministic grounded fallback answers directly from live DB/Redis facts.
 
+## Data Model
+
+### PostgreSQL Tables (`src/db/migrations/001_initial_schema.sql`)
+
+| Table | Key Columns | Constraints & Indexes |
+| --- | --- | --- |
+| `users` | `id (UUID PK)`, `email (UNIQUE)`, `name`, `role`, `password_hash` | `role IN ('customer','restaurant','rider','admin')` |
+| `restaurants` | `id (UUID PK)`, `owner_user_id (FK -> users)`, `name`, `lat`, `lng` | Coordinates used for geo dispatch & ETA |
+| `riders` | `id (UUID PK)`, `user_id (FK -> users)`, `capacity`, `active_orders`, `is_available` | `CONSTRAINT chk_rider_capacity CHECK (active_orders <= capacity)` |
+| `orders` | `id (UUID PK)`, `customer_id`, `restaurant_id`, `rider_id`, `status`, `payment_status`, `total`, `dropoff_lat/lng`, `eta_seconds`, `batched_order_ids (UUID[])`, `stop_sequence`, `surge_multiplier`, `tried_riders (UUID[])`, `dispatch_radius_km` | Indexed on `status` and `rider_id` |
+| `offers` | `id (UUID PK)`, `order_id (FK)`, `rider_id (FK)`, `status`, `expires_at`, `detour_km`, `responded_at` | Partial unique index `idx_offers_pending_unique (order_id, rider_id) WHERE status = 'PENDING'` |
+| `order_events` | `id (BIGSERIAL PK)`, `order_id (FK)`, `event_type`, `actor_id`, `actor_role`, `from_status`, `to_status`, `payload (JSONB)` | Indexed on `(order_id, created_at)` |
+| `payment_webhooks` | `id (TEXT PK)`, `event_type`, `order_id (FK)`, `amount`, `payload (JSONB)` | Primary key `id` enforces webhook idempotency |
+| `idempotency_keys` | `key (TEXT PK)`, `user_id`, `endpoint`, `request_hash`, `response_status`, `response_body` | Stores canonical SHA-256 request hash for `409` conflict detection |
+
+### Redis Keys
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `riders:geo` | GEO | Live coordinates of online riders |
+| `riders:last_seen` | ZSET | Heartbeat epoch seconds for 60s offline eviction |
+| `rider:meta:<riderId>` | HASH | Latest `lat`, `lng`, `ts`, `ewma_speed_kmh` (TTL 1h) |
+| `rider:active_orders:<riderId>` | SET | Active order IDs for zero-DB Pub/Sub fan-out |
+| `order:track:<orderId>` | Pub/Sub | Real-time location, status, and batch SSE updates |
+| `surge:zones` / `surge:zone:<zoneId>` | SET / HASH | Active ~1.1 km grid cells and `waiting_orders` counts |
+| `rl:<role>:<id>` | ZSET | Per-role sliding-window rate-limit timestamps |
+
+## Trade-Offs
+
+| Decision | Benefit | Trade-Off |
+| --- | --- | --- |
+| **Redis-only GPS pings** | Zero Postgres write load at 5s intervals; sub-ms pipeline latency. | Historical breadcrumb trails aren't persisted in Postgres (only latest coords + EWMA speed live in Redis). |
+| **Dedicated Redis subscriber per SSE stream** | Simple lifecycle and clean isolation per client disconnect. | Hits Redis free-tier max connection limits (~30–50) faster than a single multiplexed subscriber. |
+| **Single deployable (API + BullMQ + Sweeper)** | Simple deployment on one Render/Docker service with shared modules. | Under heavy scale, the BullMQ worker should be split into its own container/service for independent scaling. |
+| **Haversine × `1.35` + EWMA speed ETA** | Zero external maps API cost/latency; deterministic and fast. | Less accurate than live turn-by-turn traffic APIs (Google Maps/OSRM) during severe congestion. |
+| **Row-level `FOR UPDATE` locking on accept** | Guarantees zero double-assignment and exact capacity enforcement even across multiple replicas. | Slightly higher contention on a single hot order row (negligible because only the winning rider commits). |
+| **Fail-open rate limiter on Redis blip** | Transient Redis issues won't take down the entire API. | Brief window without throttling if Redis goes down. |
+
 ## Verification
 
 - **Unit & HTTP contract suite (`tests/unit.test.js`)**: Runs without external services (`npm test`), covering state transitions, HMAC signatures, raw-body webhook checks, ETA math, delay classification, batching, surge logic, rate limiting, and OpenAPI completeness.

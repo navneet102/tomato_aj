@@ -632,3 +632,49 @@ Signature verification must operate on the exact bytes received over the wire—
 - The model executes up to 3 tool-calling rounds against PostgreSQL and Redis and cannot invent statuses, ETAs, or events.
 - Delay classification is always computed deterministically by `src/services/delayClassifier.js`.
 - **Zero-hallucination fallback:** When `GEMINI_API_KEY` is unset (or Gemini is unreachable), the endpoint still returns a structured, factual answer built directly from the live DB/Redis facts and deterministic delay classification.
+
+---
+
+## 9. Test Logins & Feature Status
+
+### Test Logins (Seeding Actors)
+
+There are no hardcoded passwords. Generate test users and valid JWTs for all roles using `POST /api/eval/actors` (requires `ENABLE_EVAL_HOOKS=true`):
+
+```bash
+curl -X POST http://localhost:3000/api/eval/actors \
+  -H "Content-Type: application/json" \
+  -d '{
+    "riders": 2,
+    "restaurants": 1,
+    "customers": 1,
+    "near": { "lat": 28.6139, "lng": 77.2090 },
+    "rider_capacity": 2
+  }'
+```
+
+The response returns ready-to-use `id` and `token` (JWT) values for `riders`, `restaurants`, and `customers`. Pass them as `Authorization: Bearer <token>` on API calls (or `?token=<token>` on the SSE stream and `/dashboard`).
+
+### Feature Status
+
+| Feature | Status | Notes |
+| --- | :---: | --- |
+| Order API, strict state machine & `Idempotency-Key` | Done | `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status` |
+| Signed payment webhook (`HMAC-SHA256`, replay + dedup) | Done | Raw-buffer `express.raw()` mount + `crypto.timingSafeEqual` |
+| Redis Geo GPS ingestion, heartbeat `ZSET` & 5s sweeper | Done | Zero Postgres writes on `POST /api/riders/:id/location` |
+| BullMQ async dispatch & 30s delayed offer expiry | Done | Radius expansion `2 km -> 5 km -> 10 km` |
+| Atomic offer acceptance & capacity guard | Done | `SELECT ... FOR UPDATE` (`offers -> orders -> riders`) + `CHECK` constraint |
+| SSE live tracking + leg-aware EWMA ETA | Done | `GET /api/orders/:id/track` via Redis Pub/Sub |
+| Grounded Gemini AI support + delay classifier | Done | Live DB/Redis tool calls + deterministic fallback |
+| Route-aware 2-order batching (`detour < 1.5 km`) | Done | Exposes `batched_order_ids` and `stop_sequence` |
+| Zone-based surge detection (~1.1 km grid cells) | Done | `GET /api/ops/surge` + radius expansion & batch preference |
+| Role-aware Redis ZSET sliding-window rate limiter | Done | Exempts `/api/eval/*`, `/api/payments/webhook`, `/api/riders/:id/location` |
+| OpenAPI docs (`/docs`) & Leaflet ops dashboard (`/dashboard`) | Done | Served from same Express app |
+| Vitest unit & concurrency tests + load simulator | Done | `npm test` and `npm run simulate` |
+
+---
+
+## 10. AI Usage Log
+
+- **Development assistance:** Used an AI coding assistant (Antigravity / Gemini) to help scaffold the Express/ESM structure, write SQL migrations, draft Vitest tests, build the Leaflet dashboard HTML, and polish `README.md` / `ARCHITECTURE.md`. All architecture choices, locking logic, routes, and edge cases were reviewed and tested.
+- **Runtime AI:** `POST /api/support/ask` uses `@google/genai` (`gemini-2.5-flash`) with grounded function calling (`get_order_state`, `get_order_events`, `get_rider_eta`, `classify_delay`) and falls back deterministically when `GEMINI_API_KEY` is not set.
