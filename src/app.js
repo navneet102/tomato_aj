@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -11,6 +13,9 @@ import { ordersRouter } from './routes/orders.js';
 import { paymentsRouter } from './routes/payments.js';
 import { ridersRouter } from './routes/riders.js';
 import { supportRouter } from './routes/support.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DASHBOARD_DIR = path.join(__dirname, '..', 'public', 'dashboard');
 
 export function createApp() {
   const app = express();
@@ -35,6 +40,7 @@ export function createApp() {
     res.status(200).json(openApiSpec);
   });
   app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
+  app.use('/dashboard', express.static(DASHBOARD_DIR));
 
   app.use('/api/eval', evalRouter);
   app.use('/api/ops', opsRouter);
